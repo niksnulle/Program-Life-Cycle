@@ -58,8 +58,6 @@ try:
     # Visit each link
     for link in links:
 
-        print("\nChecking:", link)
-
         try:
             response = requests.get(link, headers=headers, timeout=25)
             response.raise_for_status()

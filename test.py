@@ -1,244 +1,162 @@
 
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse
 import pandas as pd
 import re
 import time
+from urllib.parse import urljoin, urlparse
 
 BASE_URL = "https://www.rdveikals.lv"
-SITEMAP_URL = BASE_URL + "/sitemap/lv"
+headers = {"User-Agent": "Mozilla/5.0"}
 
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (compatible; ProductResearchBot/1.0)"
-})
-
-all_products = []
-visited_categories = set()
+products = []
+seen = set()
 
 
-# 1. Discover categories automatically
-def discover_categories():
+def save():
+    if products:
+        pd.DataFrame(products).drop_duplicates(
+            subset="URL"
+        ).to_csv(
+            "products.csv",
+            index=False,
+            encoding="utf-8-sig"
+        )
+        print("Saved:", len(products), "products")
 
-    print("Discovering categories...")
 
-    response = session.get(SITEMAP_URL, timeout=30)
+try:
+    # Open homepage
+    response = requests.get(BASE_URL, headers=headers, timeout=25)
     response.raise_for_status()
-
     soup = BeautifulSoup(response.text, "html.parser")
 
-    categories = {}
+    # Find website links
+    links = set()
 
-    for link in soup.select("a[href]"):
+    for a in soup.select("a[href]"):
+        url = urljoin(BASE_URL, a["href"])
 
-        href = link.get("href", "")
+        if urlparse(url).netloc == urlparse(BASE_URL).netloc:
+            links.add(url)
 
-        # Only product category URLs
-        if "/categories/lv/" not in href:
-            continue
+    # Choose number of pages
+    print("1 - Specific number of pages")
+    print("2 - All pages")
 
-        # Normalize to page 1
-        if not re.search(r"/page/\d+/", href):
-            continue
+    choice = input("Choose: ")
 
-        category_url = urljoin(BASE_URL, href)
+    max_pages = None
 
-        category_url = re.sub(
-            r"/page/\d+/",
-            "/page/1/",
-            category_url
-        )
+    if choice == "1":
+        max_pages = int(input("Number of pages: "))
+        if max_pages < 1:
+            raise ValueError("Enter a positive number")
+    elif choice != "2":
+        raise ValueError("Invalid choice")
 
-        name = link.get_text(" ", strip=True)
+    # Visit each link
+    for link in links:
 
-        if category_url not in categories:
-            categories[category_url] = name
+        print("\nChecking:", link)
 
-    print("Categories discovered:", len(categories))
+        try:
+            response = requests.get(link, headers=headers, timeout=25)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, "html.parser")
 
-    return categories
+            # Find total pages
+            page_numbers = [1]
 
+            for a in soup.select("a[href]"):
+                match = re.search(r"/page/(\d+)/", a.get("href", ""))
+                if match:
+                    page_numbers.append(int(match.group(1)))
 
-# 2. Download a category page
-def get_soup(url):
+            total_pages = max(page_numbers)
 
-    response = session.get(url, timeout=30)
-    response.raise_for_status()
+            if max_pages:
+                total_pages = min(total_pages, max_pages)
 
-    return BeautifulSoup(response.text, "html.parser")
+            # Scrape pages
+            for page in range(1, total_pages + 1):
 
+                if page > 1:
+                    page_url = re.sub(
+                        r"/page/\d+/",
+                        f"/page/{page}/",
+                        link
+                    )
 
-# 3. Discover pagination
-def get_total_pages(soup):
+                    response = requests.get(
+                        page_url,
+                        headers=headers,
+                        timeout=25
+                    )
+                    response.raise_for_status()
+                    soup = BeautifulSoup(response.text, "html.parser")
 
-    pages = [1]
+                count = 0
 
-    for link in soup.select("a[href]"):
+                for a in soup.select("h3 a"):
 
-        href = link.get("href", "")
+                    name = a.get_text(" ", strip=True)
+                    url = urljoin(BASE_URL, a.get("href", ""))
 
-        match = re.search(r"/page/(\d+)/", href)
+                    if not name or url in seen:
+                        continue
 
-        if match:
-            pages.append(int(match.group(1)))
+                    # Find price
+                    container = a
+                    prices = []
 
-    return max(pages)
+                    for _ in range(8):
+                        if container.parent:
+                            container = container.parent
 
+                        prices = re.findall(
+                            r"(\d[\d\s\u00a0]*[.,]\d{2})\s*€",
+                            container.get_text(" ", strip=True)
+                        )
 
-# 4. Extract products
-def extract_products(soup, category):
+                        if prices:
+                            break
 
-    products = []
+                    if not prices:
+                        continue
 
-    for title in soup.select("h3 a"):
+                    price = float(
+                        prices[0].replace(" ", "")
+                        .replace("\u00a0", "")
+                        .replace(",", ".")
+                    )
 
-        name = title.get_text(" ", strip=True)
+                    products.append({
+                        "Product": name,
+                        "Price (€)": price,
+                        "URL": url
+                    })
 
-        if not name:
-            continue
+                    seen.add(url)
+                    count += 1
 
-        container = title
+                print(f"Page {page}/{total_pages}: {count} new products")
 
-        for _ in range(8):
+                # Save after every page
+                save()
 
-            if container.parent:
-                container = container.parent
+                time.sleep(1)
 
-            text = container.get_text(" ", strip=True)
+        except requests.RequestException as error:
+            print("Could not load:", error)
 
-            prices = re.findall(
-                r"(\d[\d\s\u00a0]*[.,]\d{2})\s*€",
-                text
-            )
+except KeyboardInterrupt:
+    print("\nScraping stopped!")
 
-            if prices:
-                break
+except Exception as error:
+    print("Error:", error)
 
-        else:
-            continue
-
-        price = prices[0]
-        price = price.replace(" ", "").replace("\u00a0", "")
-        price = float(price.replace(",", "."))
-
-        product_url = urljoin(
-            BASE_URL,
-            title.get("href", "")
-        )
-
-        products.append({
-            "Category": category,
-            "Product": name,
-            "Price (€)": price,
-            "URL": product_url
-        })
-
-    return products
-
-
-# 5. Visit every category and every page
-def scrape_category(category_url, category_name):
-
-    print(f"\nScraping: {category_name}")
-
-    try:
-
-        first_soup = get_soup(category_url)
-
-        total_pages = get_total_pages(first_soup)
-
-        print("Pages:", total_pages)
-
-        for page in range(1, total_pages + 1):
-
-            page_url = re.sub(
-                r"/page/\d+/",
-                f"/page/{page}/",
-                category_url
-            )
-
-            try:
-
-                soup = (
-                    first_soup
-                    if page == 1
-                    else get_soup(page_url)
-                )
-
-                products = extract_products(
-                    soup,
-                    category_name
-                )
-
-                all_products.extend(products)
-
-                print(
-                    f"Page {page}/{total_pages}: "
-                    f"{len(products)} products"
-                )
-
-                time.sleep(1.5)
-
-            except requests.RequestException as error:
-
-                print("Page error:", error)
-
-    except requests.RequestException as error:
-
-        print("Category error:", error)
-
-
-# 6. Main program
-def main():
-
-    categories = discover_categories()
-
-    for category_url, category_name in categories.items():
-
-        if category_url in visited_categories:
-            continue
-
-        visited_categories.add(category_url)
-
-        scrape_category(
-            category_url,
-            category_name or "Unknown"
-        )
-
-    # 7. Save results
-    df = pd.DataFrame(all_products)
-
-    if df.empty:
-
-        print("No products found. Check the HTML selectors.")
-        return
-
-    df.drop_duplicates(
-        subset=["URL"],
-        inplace=True
-    )
-
-    df.to_excel(
-        "RD_ALL_PRODUCTS.xlsx",
-        index=False
-    )
-
-    df.to_csv(
-        "RD_ALL_PRODUCTS.csv",
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-    print("\n============================")
-    print("SCRAPING FINISHED")
-    print("============================")
-    print("Categories:", len(categories))
-    print("Products:", len(df))
-    print("Excel: RD_ALL_PRODUCTS.xlsx")
-    print("CSV: RD_ALL_PRODUCTS.csv")
-
-
-if __name__ == "__main__":
-    main()
-
+finally:
+    save()
+    print("\nFinished! Total unique products:", len(seen))
+    print("Saved to products.csv")

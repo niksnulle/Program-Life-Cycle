@@ -8,14 +8,11 @@ from urllib.parse import urlsplit
 import webbrowser
 
 from automation import StaleProductAutomation
-from config import AUTO_CHECK_INTERVAL_MINUTES, RETAILERS
+from config import AUTO_CHECK_INTERVAL_MINUTES, RETAILERS, DISPLAY_LIMIT, MAX_LOG_LINES, LIVE_REFRESH_SECONDS, FILTER_DEBOUNCE_MS
 from database import Database
 from scraper import ScrapeCancelled, StoreScraper
 
-DISPLAY_LIMIT = 500
-MAX_LOG_LINES = 1000
-LIVE_REFRESH_SECONDS = 3.0   
-FILTER_DEBOUNCE_MS = 250 
+
 _SELECTION_MODIFIERS = 0x0001 | 0x0004 | (0x0008 if sys.platform == "darwin" else 0)
 
 class ScraperApp:

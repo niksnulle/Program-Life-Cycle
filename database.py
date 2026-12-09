@@ -6,9 +6,11 @@ import sqlite3
 
 from config import DATABASE_PATH
 
+# Digits, optional thousands groups (" 299", ",299", ".299") and an optional
+# decimal part. Stops at the first gap, so "129,00 € 149,00 €" -> "129,00".
 _PRICE_NUMBER = re.compile(r"\d+(?:[\s.,]\d{3})*(?:[.,]\d+)?")
 
-_SEP = "\x1f"  
+_SEP = "\x1f"  # unit separator: cannot appear in a category name
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS retailers (
@@ -32,7 +34,8 @@ _SCHEMA = """
         name TEXT NOT NULL,
         price TEXT,
         price_value REAL,
-        scraped_at TEXT
+        scraped_date TEXT,   -- YYYY-MM-DD
+        scraped_time TEXT    -- HH:MM:SS
     );
     CREATE TABLE IF NOT EXISTS product_categories (
         product_id INTEGER NOT NULL,
@@ -46,8 +49,18 @@ _SCHEMA = """
 """
 
 
-def _now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def _now_stamp():
+    """(date, time, combined) of the current moment, e.g. ('2026-12-09', '14:05:31', '2026-12-09 14:05:31')."""
+    now = datetime.now()
+    return (
+        now.strftime("%Y-%m-%d"),
+        now.strftime("%H:%M:%S"),
+        now.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+def _has_column(db, table, column):
+    return any(row[1] == column for row in db.execute(f"PRAGMA table_info({table})"))
 
 
 def parse_price(text):
@@ -117,6 +130,9 @@ class Database:
         finally:
             conn.close()
 
+    # ------------------------------------------------------------------
+    # Upgrade databases created by earlier versions of this program
+    # ------------------------------------------------------------------
     def _migrate(self):
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             cols = {row[1] for row in db.execute("PRAGMA table_info(products)")}
@@ -129,8 +145,11 @@ class Database:
                     "UPDATE products SET price_value = ? WHERE id = ?",
                     [(parse_price(price), pid) for pid, price in rows],
                 )
-            if "scraped_at" not in cols:
-                db.execute("ALTER TABLE products ADD COLUMN scraped_at TEXT")
+            # Only the (empty) columns are added here. Converting the existing
+            # scraped_at values is done in batches by migrate_scraped_at.py.
+            for column in ("scraped_date", "scraped_time"):
+                if column not in cols:
+                    db.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT")
             db.execute("UPDATE products SET price = NULL WHERE price = ''")
             db.commit()
             table_sql = db.execute(
@@ -177,6 +196,9 @@ class Database:
             db.execute("PRAGMA foreign_keys = ON")
             db.close()
 
+    # ------------------------------------------------------------------
+    # Retailers / categories
+    # ------------------------------------------------------------------
     def get_or_create_retailer(self, name, base_url):
         with self.connect() as db:
             db.execute(
@@ -208,20 +230,29 @@ class Database:
             rows = db.execute(sql, params).fetchall()
         return [{"id": r[0], "name": r[1], "url": r[2]} for r in rows]
 
-    def _upsert_product(self, db, category_id, product, scraped_at):
+    # ------------------------------------------------------------------
+    # Products
+    # ------------------------------------------------------------------
+    def _upsert_product(self, db, category_id, product, stamp, legacy_column):
         price = product.get("price") or None
         price_val = product.get("price_value")
         if price_val is None and price:
             price_val = parse_price(price)
-        ts = product.get("scraped_at") or scraped_at
+        date_s, time_s, full = stamp
 
+        columns = ["product_url", "name", "price", "price_value", "scraped_date", "scraped_time"]
+        values = [product["url"], product["name"], price, price_val, date_s, time_s]
+        if legacy_column:
+            # A database that still has the old scraped_at column (possibly
+            # NOT NULL) keeps it filled until migrate_scraped_at.py drops it.
+            columns.append("scraped_at")
+            values.append(full)
+        updates = ", ".join(f"{c}=excluded.{c}" for c in columns[1:])
         db.execute(
-            """INSERT INTO products(product_url, name, price, price_value, scraped_at)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(product_url) DO UPDATE SET
-                   name=excluded.name, price=excluded.price,
-                   price_value=excluded.price_value, scraped_at=excluded.scraped_at""",
-            (product["url"], product["name"], price, price_val, ts),
+            f"INSERT INTO products({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(product_url) DO UPDATE SET {updates}",
+            values,
         )
         pid = db.execute(
             "SELECT id FROM products WHERE product_url = ?", (product["url"],)
@@ -234,10 +265,11 @@ class Database:
     def save_products_batch(self, category_id, products):
         if not products:
             return
-        ts = _now()
+        stamp = _now_stamp()
         with self.connect() as db:
+            legacy = _has_column(db, "products", "scraped_at")
             for p in products:
-                self._upsert_product(db, category_id, p, ts)
+                self._upsert_product(db, category_id, p, stamp, legacy)
 
     def get_known_product_names(self, product_urls):
         if not product_urls:
@@ -287,6 +319,7 @@ class Database:
             where.append("CASEFOLD(p.product_url) LIKE ? ESCAPE '\\'")
             params.append(_like(url_search))
         if category_search.strip():
+            # Subquery: a matching product still lists ALL of its categories.
             where.append("""p.id IN (
                 SELECT pc2.product_id FROM product_categories pc2
                 JOIN categories c2 ON c2.id = pc2.category_id
@@ -310,28 +343,39 @@ class Database:
 
     def search_products(self, name_search="", url_search="", category_search="",
                         retailer_id=None, limit=None):
-        """Rows: (id, retailers, categories, name, price, scraped_at, url).
+        """Rows: (id, retailers, categories, name, price, scraped_date, scraped_time, url).
+
+        Works before, during and after migrate_scraped_at.py: rows that are not
+        converted yet fall back to the pieces of the old scraped_at text.
 
         `limit` keeps the GUI fast on large databases; use count_products()
         for the real total.
         """
         where, params = self._product_filters(name_search, url_search, category_search, retailer_id)
-        sql = f"""
-            SELECT p.id, GROUP_CONCAT(DISTINCT r.name), GROUP_CONCAT(c.name, char(31)),
-                   p.name, p.price, p.scraped_at, p.product_url
-            {self._JOINS}
-            WHERE {where}
-            GROUP BY p.id
-            ORDER BY p.name COLLATE NOCASE
-        """
+        # The category list is joined in Python: GROUP_CONCAT(... ORDER BY ...)
+        # needs SQLite 3.44+, which older Python installs do not have.
         if limit:
-            sql += " LIMIT ?"
             params = params + [int(limit)]
         with self.connect() as db:
+            if _has_column(db, "products", "scraped_at"):
+                date_expr = "COALESCE(p.scraped_date, substr(p.scraped_at, 1, 10))"
+                time_expr = "COALESCE(p.scraped_time, substr(p.scraped_at, 12, 8))"
+            else:
+                date_expr, time_expr = "p.scraped_date", "p.scraped_time"
+            sql = f"""
+                SELECT p.id, GROUP_CONCAT(DISTINCT r.name), GROUP_CONCAT(c.name, char(31)),
+                       p.name, p.price, {date_expr}, {time_expr}, p.product_url
+                {self._JOINS}
+                WHERE {where}
+                GROUP BY p.id
+                ORDER BY p.name COLLATE NOCASE
+            """
+            if limit:
+                sql += " LIMIT ?"
             rows = db.execute(sql, params).fetchall()
         return [
             (pid, retailers,
              ", ".join(sorted((cats or "").split(_SEP), key=str.casefold)),
-             name, price, scraped_at, url)
-            for pid, retailers, cats, name, price, scraped_at, url in rows
+             name, price, date_s, time_s, url)
+            for pid, retailers, cats, name, price, date_s, time_s, url in rows
         ]

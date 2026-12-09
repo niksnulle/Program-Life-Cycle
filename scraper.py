@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
+
 from config import (
     HEADERS, MAX_PAGES, MAX_RETRIES, MAX_WORKERS, PAGE_QUERY_PARAMS,
     REFETCH_KNOWN_DETAIL_PAGES, REQUEST_DELAY, REQUEST_TIMEOUT,
@@ -35,7 +36,9 @@ class StoreScraper:
         self._pool = None
         self._pool_lock = threading.Lock()
 
-
+    # ------------------------------------------------------------------
+    # Cancellation, rate limiting, HTTP
+    # ------------------------------------------------------------------
     def _check_cancelled(self):
         if self.cancel_event.is_set():
             raise ScrapeCancelled
@@ -68,6 +71,8 @@ class StoreScraper:
         return s
 
     def _get_pool(self):
+        # One pool for the whole scraper. Its threads (and their thread-local
+        # sessions) are reused; a new pool per page leaked a session per thread.
         with self._pool_lock:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
@@ -143,6 +148,9 @@ class StoreScraper:
             raise
         return results
 
+    # ------------------------------------------------------------------
+    # URL / text helpers
+    # ------------------------------------------------------------------
     def _abs(self, href):
         return urljoin(self.config["base_url"].rstrip("/") + "/", href.strip())
 
@@ -168,6 +176,9 @@ class StoreScraper:
     def _norm_link(self, href):
         return self._norm_url(self._abs(href))
 
+    # ------------------------------------------------------------------
+    # Categories
+    # ------------------------------------------------------------------
     def _category_from_link(self, link):
         href = (link.get("href") or "").strip()
         if not self._usable_href(href):
@@ -198,6 +209,8 @@ class StoreScraper:
         for link in soup.select(self.config["category_link_selector"]):
             add(self._category_from_link(link))
 
+        # Baltic Data lazy-loads each category branch through fragment URLs;
+        # walk them all (breadth first). The hrefs inside are the store's own.
         frag_sel = self.config.get("category_fragment_selector")
         pending = []
         if frag_sel:
@@ -235,6 +248,14 @@ class StoreScraper:
 
         return found
 
+    # ------------------------------------------------------------------
+    # Pagination
+    #
+    # Page numbers are only read from EXPLICIT markers: /page/N, /pg/N,
+    # /lapa/N, a ?page=N style parameter, a data-page attribute, or "/N"
+    # appended to the category's own path. A trailing number on its own is
+    # NOT a page number: it is usually the category's ID.
+    # ------------------------------------------------------------------
     @staticmethod
     def _path_page(path, base_path):
         """N if path is exactly '<base_path>/N', else None."""
@@ -353,19 +374,76 @@ class StoreScraper:
         pool.sort(key=lambda item: item[0])
         return pool[0][1]
 
+    # ------------------------------------------------------------------
+    # Products
+    # ------------------------------------------------------------------
+    def _cards(self, soup):
+        """The product cards of a listing page.
+
+        With "product_card_anchor_selector" configured, a card is found from its
+        own product link: the largest surrounding element that still contains
+        just that one product (one such link, and no second price). That does
+        not depend on the class of the card's outer element.
+
+        "product_card_selector" is used when no anchor selector is set, and
+        otherwise adds any card the anchors missed (e.g. a card without a title
+        link).
+        """
+        cfg = self.config
+        anchor_sel = cfg.get("product_card_anchor_selector")
+        card_sel = cfg.get("product_card_selector")
+        cards = []
+        if anchor_sel:
+            price_sel = cfg.get("product_price_selector")
+            seen = set()
+            for anchor in soup.select(anchor_sel):
+                card = anchor
+                for _ in range(8):
+                    parent = card.parent
+                    if parent is None or parent.name in ("body", "html", "[document]"):
+                        break
+                    if len(parent.select(anchor_sel)) > 1:
+                        break
+                    if price_sel and len(parent.select(price_sel)) > 1:
+                        break
+                    card = parent
+                if id(card) not in seen:
+                    seen.add(id(card))
+                    cards.append(card)
+        if card_sel:
+            covered = {id(c) for c in cards}
+            for extra in soup.select(card_sel):
+                if id(extra) in covered:
+                    continue
+                if any(id(parent) in covered for parent in extra.parents):
+                    continue                      # inside a card found via its anchor
+                if anchor_sel and extra.select_one(anchor_sel) is not None:
+                    continue                      # contains one: that card is already known
+                cards.append(extra)
+        return cards
+
     def _listing_products(self, soup):
         cfg = self.config
         out = []
-        for card in soup.select(cfg["product_card_selector"]):
+        for card in self._cards(soup):
             link = card.select_one(cfg["product_link_selector"])
             if not link or not self._usable_href(link.get("href")):
                 continue
             name_attr = cfg.get("product_name_attribute")
             name = (name_attr and (link.get(name_attr) or card.get(name_attr))) or ""
-            if not name and cfg.get("product_name_selector"):
-                el = card.select_one(cfg["product_name_selector"])
+            name_sels = cfg.get("product_name_selector") or []
+            if isinstance(name_sels, str):
+                name_sels = [name_sels]
+            for sel in name_sels:          # tried in order until one gives a name
+                if name:
+                    break
+                el = card.select_one(sel)
                 if el:
-                    name = el.get(name_attr, "") if name_attr else el.get_text(" ", strip=True)
+                    name = (
+                        (el.get(name_attr, "") if name_attr else "")
+                        or el.get_text(" ", strip=True)
+                        or el.get("title") or el.get("alt") or el.get("aria-label") or ""
+                    )
 
             price_attr = cfg.get("product_price_attribute")
             price = card.get(price_attr, "") if price_attr else ""
@@ -426,7 +504,7 @@ class StoreScraper:
         page_url = category_url
         base_path = urlsplit(category_url).path.rstrip("/").lower()
         visited_pages = set()
-        seen_products = set()   
+        seen_products = set()   # every product URL already handled in this category
         saved = 0
 
         def left():
@@ -470,7 +548,9 @@ class StoreScraper:
                         batch.append(prod)
                 if first_page and not batch:
                     title = self._clean(soup.title.get_text()) if soup.title else "(no title)"
-                    log(f"  No products matched on {page_url} (page title: {title!r})")
+                    log(f"  No products matched on {page_url} "
+                        f"(page title: {title!r}, {len(str(soup))} characters of HTML; "
+                        f"a very short page usually means the site blocked the request)")
                 del soup
                 if batch:
                     self.database.save_products_batch(category_id, batch)

@@ -180,15 +180,15 @@ class ScraperApp:
 
         table_frame = ttk.Frame(frame)
         table_frame.pack(fill="both", expand=True)
-        cols = ("retailer", "category", "name", "price", "scraped_at", "url")
+        cols = ("retailer", "category", "name", "price", "scraped_date", "scraped_time", "url")
         self.product_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=20)
         headers = {
             "retailer": "Retailer", "category": "Category", "name": "Product",
-            "price": "Price", "scraped_at": "Scraped", "url": "Product URL",
+            "price": "Price", "scraped_date": "Date", "scraped_time": "Time", "url": "Product URL",
         }
         widths = {
             "retailer": 120, "category": 150, "name": 220,
-            "price": 85, "scraped_at": 135, "url": 280,
+            "price": 85, "scraped_date": 90, "scraped_time": 70, "url": 280,
         }
         for c in cols:
             self.product_tree.heading(c, text=headers[c])
@@ -224,7 +224,7 @@ class ScraperApp:
                 return ""
             item_id = sel[0]
         vals = self.product_tree.item(item_id, "values")
-        url = (vals[5] or "").strip() if vals and len(vals) >= 6 else ""
+        url = (vals[6] or "").strip() if vals and len(vals) >= 7 else ""
         return url if urlsplit(url).scheme.lower() in ("http", "https") else ""
 
     def _open_selected_url(self, item_id=None):
@@ -366,10 +366,11 @@ class ScraperApp:
         total = self.database.count_products(*filters, retailer_id=rid)
         rows = self.database.search_products(*filters, retailer_id=rid, limit=DISPLAY_LIMIT)
         self.product_tree.delete(*self.product_tree.get_children())
-        for _pid, retailer, category, name, price, scraped_at, url in rows:
+        for _pid, retailer, category, name, price, scraped_date, scraped_time, url in rows:
             self.product_tree.insert(
                 "", tk.END,
-                values=(retailer or "", category or "", name, price or "", scraped_at or "", url),
+                values=(retailer or "", category or "", name, price or "",
+                        scraped_date or "", scraped_time or "", url),
             )
         if total > DISPLAY_LIMIT:
             self.product_count_var.set(f"Showing {DISPLAY_LIMIT} of {total} products")

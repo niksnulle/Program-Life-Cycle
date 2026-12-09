@@ -1,1 +1,4 @@
-# Python 3.9 or newer\nrequests>=2.31,<3\nbeautifulsoup4>=4.12,<5\npandas>=2.0,<3\n
+# Python 3.9 or newer
+requests>=2.31,<3
+beautifulsoup4>=4.12,<5
+pandas>=2.0,<3

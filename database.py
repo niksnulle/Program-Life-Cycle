@@ -1,16 +1,15 @@
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import sqlite3
+from urllib.parse import urlsplit
 
 from config import DATABASE_PATH
 
-# Digits, optional thousands groups (" 299", ",299", ".299") and an optional
-# decimal part. Stops at the first gap, so "129,00 € 149,00 €" -> "129,00".
 _PRICE_NUMBER = re.compile(r"\d+(?:[\s.,]\d{3})*(?:[.,]\d+)?")
 
-_SEP = "\x1f"  # unit separator: cannot appear in a category name
+_SEP = "\x1f" 
 
 _SCHEMA = """
     CREATE TABLE IF NOT EXISTS retailers (
@@ -50,7 +49,6 @@ _SCHEMA = """
 
 
 def _now_stamp():
-    """(date, time, combined) of the current moment, e.g. ('2026-12-09', '14:05:31', '2026-12-09 14:05:31')."""
     now = datetime.now()
     return (
         now.strftime("%Y-%m-%d"),
@@ -64,7 +62,6 @@ def _has_column(db, table, column):
 
 
 def parse_price(text):
-    """Turn '1 299,00 €' / '1,299.00' / '12,50' into a float (None if no number)."""
     if text is None:
         return None
     match = _PRICE_NUMBER.search(str(text).replace("\xa0", " "))
@@ -94,7 +91,6 @@ def parse_price(text):
 
 
 def _like(term):
-    """LIKE pattern for a case-insensitive (Unicode) 'contains' search."""
     escaped = (
         term.strip().casefold()
         .replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -117,7 +113,6 @@ class Database:
 
     @contextmanager
     def connect(self):
-        """Commit on success, roll back on error, always close."""
         conn = sqlite3.connect(self.path, timeout=30)
         try:
             conn.create_function("CASEFOLD", 1, _casefold, deterministic=True)
@@ -130,9 +125,6 @@ class Database:
         finally:
             conn.close()
 
-    # ------------------------------------------------------------------
-    # Upgrade databases created by earlier versions of this program
-    # ------------------------------------------------------------------
     def _migrate(self):
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             cols = {row[1] for row in db.execute("PRAGMA table_info(products)")}
@@ -145,8 +137,6 @@ class Database:
                     "UPDATE products SET price_value = ? WHERE id = ?",
                     [(parse_price(price), pid) for pid, price in rows],
                 )
-            # Only the (empty) columns are added here. Converting the existing
-            # scraped_at values is done in batches by migrate_scraped_at.py.
             for column in ("scraped_date", "scraped_time"):
                 if column not in cols:
                     db.execute(f"ALTER TABLE products ADD COLUMN {column} TEXT")
@@ -160,12 +150,6 @@ class Database:
             self._rebuild_categories_table()
 
     def _rebuild_categories_table(self):
-        """Drop the old UNIQUE (retailer_id, name) constraint.
-
-        SQLite cannot drop a constraint in place, so the table is rebuilt.
-        Foreign keys are off meanwhile; otherwise DROP TABLE would cascade-delete
-        every row of product_categories.
-        """
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
             db.execute("PRAGMA foreign_keys = OFF")
@@ -196,9 +180,6 @@ class Database:
             db.execute("PRAGMA foreign_keys = ON")
             db.close()
 
-    # ------------------------------------------------------------------
-    # Retailers / categories
-    # ------------------------------------------------------------------
     def get_or_create_retailer(self, name, base_url):
         with self.connect() as db:
             db.execute(
@@ -230,9 +211,6 @@ class Database:
             rows = db.execute(sql, params).fetchall()
         return [{"id": r[0], "name": r[1], "url": r[2]} for r in rows]
 
-    # ------------------------------------------------------------------
-    # Products
-    # ------------------------------------------------------------------
     def _upsert_product(self, db, category_id, product, stamp, legacy_column):
         price = product.get("price") or None
         price_val = product.get("price_value")
@@ -243,8 +221,6 @@ class Database:
         columns = ["product_url", "name", "price", "price_value", "scraped_date", "scraped_time"]
         values = [product["url"], product["name"], price, price_val, date_s, time_s]
         if legacy_column:
-            # A database that still has the old scraped_at column (possibly
-            # NOT NULL) keeps it filled until migrate_scraped_at.py drops it.
             columns.append("scraped_at")
             values.append(full)
         updates = ", ".join(f"{c}=excluded.{c}" for c in columns[1:])
@@ -307,6 +283,117 @@ class Database:
         return linked
 
     @staticmethod
+    def _effective_stamp_expr(db):
+        if _has_column(db, "products", "scraped_at"):
+            date_expr = "COALESCE(p.scraped_date, substr(p.scraped_at, 1, 10))"
+            time_expr = "COALESCE(NULLIF(p.scraped_time, ''), substr(p.scraped_at, 12, 8), '00:00:00')"
+        else:
+            date_expr = "p.scraped_date"
+            time_expr = "COALESCE(NULLIF(p.scraped_time, ''), '00:00:00')"
+        return f"trim({date_expr} || ' ' || {time_expr})"
+
+    @staticmethod
+    def _retailer_id_from_url(url, retailers_by_host):
+        host = (urlsplit(url or "").netloc or "").lower()
+        if not host:
+            return None
+        if host in retailers_by_host:
+            return retailers_by_host[host]
+        for r_host, rid in retailers_by_host.items():
+            if host == r_host or host.endswith("." + r_host):
+                return rid
+        return None
+
+    def get_stale_products(self, max_age_days=7, product_ids=None):
+        cutoff = (datetime.now() - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self.connect() as db:
+            stamp_expr = self._effective_stamp_expr(db)
+            retailers_by_host = {}
+            retailer_names = {}
+            for rid, rname, base_url in db.execute("SELECT id, name, base_url FROM retailers"):
+                retailer_names[rid] = rname
+                r_host = (urlsplit(base_url or "").netloc or "").lower()
+                if r_host:
+                    retailers_by_host[r_host] = rid
+
+            where = [f"{stamp_expr} <> ''", f"{stamp_expr} < ?"]
+            params = [cutoff]
+            if product_ids is not None:
+                ids = list(product_ids)
+                if not ids:
+                    return []
+                ph = ",".join("?" for _ in ids)
+                where.append(f"p.id IN ({ph})")
+                params.extend(ids)
+
+            stale_rows = db.execute(
+                f"SELECT p.id, p.product_url, p.name FROM products p WHERE {' AND '.join(where)}",
+                params,
+            ).fetchall()
+            if not stale_rows:
+                return []
+
+            stale_ids = [r[0] for r in stale_rows]
+            cats_by_prod = {pid: [] for pid in stale_ids}
+            linked_rids_by_prod = {pid: [] for pid in stale_ids}
+
+            for i in range(0, len(stale_ids), 400):
+                chunk = stale_ids[i:i + 400]
+                ph = ",".join("?" for _ in chunk)
+                cat_rows = db.execute(
+                    f"""
+                    SELECT pc.product_id, c.id, c.name, c.url, c.retailer_id
+                    FROM product_categories pc
+                    JOIN categories c ON c.id = pc.category_id
+                    WHERE pc.product_id IN ({ph})
+                    """,
+                    chunk,
+                ).fetchall()
+                for pid, cid, cname, curl, crid in cat_rows:
+                    cats_by_prod[pid].append({
+                        "id": cid, "name": cname, "url": curl, "retailer_id": crid
+                    })
+                    if crid not in linked_rids_by_prod[pid]:
+                        linked_rids_by_prod[pid].append(crid)
+
+        results = []
+        for pid, purl, pname in stale_rows:
+            rid = self._retailer_id_from_url(purl, retailers_by_host)
+            if rid is None and linked_rids_by_prod[pid]:
+                rid = linked_rids_by_prod[pid][0]
+            rname = retailer_names.get(rid) or "Unknown store"
+            p_cats = [
+                {"id": c["id"], "name": c["name"], "url": c["url"]}
+                for c in cats_by_prod[pid]
+                if rid is None or c["retailer_id"] == rid
+            ] or [
+                {"id": c["id"], "name": c["name"], "url": c["url"]}
+                for c in cats_by_prod[pid]
+            ]
+            results.append({
+                "id": pid,
+                "product_url": purl,
+                "name": pname,
+                "retailer_id": rid,
+                "retailer_name": rname,
+                "categories": p_cats,
+            })
+        return results
+
+    def delete_products_by_ids(self, product_ids):
+        ids = list(product_ids)
+        if not ids:
+            return 0
+        deleted = 0
+        with self.connect() as db:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                ph = ",".join("?" for _ in chunk)
+                cur = db.execute(f"DELETE FROM products WHERE id IN ({ph})", chunk)
+                deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        return deleted
+
+    @staticmethod
     def _product_filters(name_search, url_search, category_search, retailer_id):
         where, params = [], []
         if retailer_id is not None:
@@ -319,7 +406,6 @@ class Database:
             where.append("CASEFOLD(p.product_url) LIKE ? ESCAPE '\\'")
             params.append(_like(url_search))
         if category_search.strip():
-            # Subquery: a matching product still lists ALL of its categories.
             where.append("""p.id IN (
                 SELECT pc2.product_id FROM product_categories pc2
                 JOIN categories c2 ON c2.id = pc2.category_id
@@ -341,19 +427,9 @@ class Database:
                 f"SELECT COUNT(DISTINCT p.id) {self._JOINS} WHERE {where}", params
             ).fetchone()[0]
 
-    def search_products(self, name_search="", url_search="", category_search="",
-                        retailer_id=None, limit=None):
-        """Rows: (id, retailers, categories, name, price, scraped_date, scraped_time, url).
-
-        Works before, during and after migrate_scraped_at.py: rows that are not
-        converted yet fall back to the pieces of the old scraped_at text.
-
-        `limit` keeps the GUI fast on large databases; use count_products()
-        for the real total.
-        """
+    def search_products(self, name_search="", url_search="", category_search="", retailer_id=None, limit=None):
+        
         where, params = self._product_filters(name_search, url_search, category_search, retailer_id)
-        # The category list is joined in Python: GROUP_CONCAT(... ORDER BY ...)
-        # needs SQLite 3.44+, which older Python installs do not have.
         if limit:
             params = params + [int(limit)]
         with self.connect() as db:

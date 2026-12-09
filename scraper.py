@@ -36,9 +36,6 @@ class StoreScraper:
         self._pool = None
         self._pool_lock = threading.Lock()
 
-    # ------------------------------------------------------------------
-    # Cancellation, rate limiting, HTTP
-    # ------------------------------------------------------------------
     def _check_cancelled(self):
         if self.cancel_event.is_set():
             raise ScrapeCancelled
@@ -71,8 +68,6 @@ class StoreScraper:
         return s
 
     def _get_pool(self):
-        # One pool for the whole scraper. Its threads (and their thread-local
-        # sessions) are reused; a new pool per page leaked a session per thread.
         with self._pool_lock:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=MAX_WORKERS)
@@ -148,9 +143,6 @@ class StoreScraper:
             raise
         return results
 
-    # ------------------------------------------------------------------
-    # URL / text helpers
-    # ------------------------------------------------------------------
     def _abs(self, href):
         return urljoin(self.config["base_url"].rstrip("/") + "/", href.strip())
 
@@ -176,9 +168,6 @@ class StoreScraper:
     def _norm_link(self, href):
         return self._norm_url(self._abs(href))
 
-    # ------------------------------------------------------------------
-    # Categories
-    # ------------------------------------------------------------------
     def _category_from_link(self, link):
         href = (link.get("href") or "").strip()
         if not self._usable_href(href):
@@ -209,8 +198,6 @@ class StoreScraper:
         for link in soup.select(self.config["category_link_selector"]):
             add(self._category_from_link(link))
 
-        # Baltic Data lazy-loads each category branch through fragment URLs;
-        # walk them all (breadth first). The hrefs inside are the store's own.
         frag_sel = self.config.get("category_fragment_selector")
         pending = []
         if frag_sel:
@@ -248,14 +235,6 @@ class StoreScraper:
 
         return found
 
-    # ------------------------------------------------------------------
-    # Pagination
-    #
-    # Page numbers are only read from EXPLICIT markers: /page/N, /pg/N,
-    # /lapa/N, a ?page=N style parameter, a data-page attribute, or "/N"
-    # appended to the category's own path. A trailing number on its own is
-    # NOT a page number: it is usually the category's ID.
-    # ------------------------------------------------------------------
     @staticmethod
     def _path_page(path, base_path):
         """N if path is exactly '<base_path>/N', else None."""
@@ -374,9 +353,6 @@ class StoreScraper:
         pool.sort(key=lambda item: item[0])
         return pool[0][1]
 
-    # ------------------------------------------------------------------
-    # Products
-    # ------------------------------------------------------------------
     def _cards(self, soup):
         """The product cards of a listing page.
 
@@ -416,9 +392,9 @@ class StoreScraper:
                 if id(extra) in covered:
                     continue
                 if any(id(parent) in covered for parent in extra.parents):
-                    continue                      # inside a card found via its anchor
+                    continue                     
                 if anchor_sel and extra.select_one(anchor_sel) is not None:
-                    continue                      # contains one: that card is already known
+                    continue                      
                 cards.append(extra)
         return cards
 
@@ -434,7 +410,7 @@ class StoreScraper:
             name_sels = cfg.get("product_name_selector") or []
             if isinstance(name_sels, str):
                 name_sels = [name_sels]
-            for sel in name_sels:          # tried in order until one gives a name
+            for sel in name_sels:          
                 if name:
                     break
                 el = card.select_one(sel)
@@ -465,8 +441,6 @@ class StoreScraper:
 
     @classmethod
     def _name_from_title(cls, title):
-        """'<name> - <site>' -> '<name>'. Only the LAST separator is removed, so
-        separators inside the product name are kept exactly as written."""
         seps = list(cls._TITLE_SEP_RE.finditer(title))
         if not seps:
             return title
@@ -498,13 +472,12 @@ class StoreScraper:
             "price_value": parse_price(price),
         }
 
-    def scrape_category(self, category_id, category_url, max_products=0,
-                        progress_callback=None, log_callback=None):
+    def scrape_category(self, category_id, category_url, max_products=0, progress_callback=None, log_callback=None):
         log = log_callback or (lambda _: None)
         page_url = category_url
         base_path = urlsplit(category_url).path.rstrip("/").lower()
         visited_pages = set()
-        seen_products = set()   # every product URL already handled in this category
+        seen_products = set()   
         saved = 0
 
         def left():

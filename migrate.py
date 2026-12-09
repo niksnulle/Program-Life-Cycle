@@ -1,17 +1,18 @@
-#!/usr/bin/env python3
+
 """
 Database migration: split products.scraped_at into two columns.
 
-    scraped_at    "2000-12-09 14:05:31"
+    scraped_at    "2026-12-09 14:05:31"
         becomes
-    scraped_date  "2000-12-09"
+    scraped_date  "2026-12-09"
     scraped_time  "14:05:31"
 
 How it works
 ------------
-* The two new columns are added first.
+* The two new columns are added first (instant, schema only).
 * The existing rows are then converted in BATCHES (default 1000 rows). Every
-  batch is its own transaction.
+  batch is its own transaction, so the database is never locked for long, the
+  Store Scraper can keep running, and nothing is changed "all at once".
 * The migration is RESUMABLE: Ctrl+C (or a crash) loses at most the batch in
   progress. Run the script again and it continues with the rows that are still
   unconverted. Running it on a finished database does nothing.
@@ -24,11 +25,11 @@ How it works
 
 Usage
 -----
-    python migrate_scraped_at.py                       # default database from config.py
-    python migrate_scraped_at.py --dry-run             # only report, change nothing
-    python migrate_scraped_at.py --batch-size 500 --pause 0.2
-    python migrate_scraped_at.py --drop-old-column     # remove scraped_at once all rows are converted
-    python migrate_scraped_at.py --db path\\to\\store_scraper.db
+    python migrate.py                       # default database from config.py
+    python migrate.py --dry-run             # only report, change nothing
+    python migrate.py --batch-size 500 --pause 0.2
+    python migrate.py --drop-old-column     # remove scraped_at once all rows are converted
+    python migrate.py --db path\\to\\store_scraper.db
 """
 
 import argparse
@@ -43,23 +44,23 @@ from pathlib import Path
 DEFAULT_BATCH_SIZE = 1000
 NEW_COLUMNS = ("scraped_date", "scraped_time")
 
-# "2026-12-09", "2026-12-09 14:05", "2026-12-09 14:05:31", "2026-12-09T14:05:31.123456"
 _STAMP = re.compile(
     r"^\s*(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)(?:[.,]\d+)?)?"
 )
 
 
 def split_timestamp(text):
+
     match = _STAMP.match(str(text))
     if not match:
         return None
     date_part, time_part = match.groups()
     try:
-        datetime.strptime(date_part, "%Y-%m-%d")      # rejects e.g. 2026-13-45
+        datetime.strptime(date_part, "%Y-%m-%d") 
         if time_part is not None:
             if len(time_part) == 5:
                 time_part += ":00"
-            datetime.strptime(time_part, "%H:%M:%S")  # rejects e.g. 25:61:00
+            datetime.strptime(time_part, "%H:%M:%S")
     except ValueError:
         return None
     return date_part, time_part
@@ -74,7 +75,6 @@ def _unconverted_where():
 
 
 def needs_migration(db_path):
-    """True if the database still has rows whose scraped_at is not converted."""
     path = Path(db_path)
     if not path.exists():
         return False
@@ -90,7 +90,6 @@ def needs_migration(db_path):
 
 
 def make_backup(db_path, log=print):
-    """Copy the database with SQLite's backup API (safe even while it is in use)."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_path = Path(f"{db_path}.bak-{stamp}")
     with closing(sqlite3.connect(str(db_path), timeout=30)) as src, \
@@ -110,6 +109,7 @@ def migrate(
     log=print,
     on_batch=None,
 ):
+    
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
     path = Path(db_path)
@@ -143,7 +143,7 @@ def migrate(
             total = db.execute(
                 f"SELECT COUNT(*) FROM products WHERE {_unconverted_where()}"
             ).fetchone()[0]
-        else:  # dry run on a database that has not got the new columns yet
+        else: 
             total = db.execute(
                 "SELECT COUNT(*) FROM products WHERE scraped_at IS NOT NULL AND scraped_at <> ''"
             ).fetchone()[0]
@@ -156,8 +156,8 @@ def migrate(
             + ("AND scraped_date IS NULL " if have_new else "")
             + "ORDER BY id LIMIT ?"
         )
-        last_id = 0          # keyset paging: always moves forward, so an
-        batch_number = 0     # unreadable value can never cause an endless loop
+        last_id = 0         
+        batch_number = 0    
         invalid_examples = []
 
         while True:
@@ -178,10 +178,8 @@ def migrate(
                     updates.append((parts[0], parts[1], row_id))
 
             if updates and not dry_run:
-                with db:  # one transaction per batch: committed here, rolled back on error
+                with db: 
                     db.executemany(
-                        # "AND scraped_date IS NULL": never overwrite a row the program
-                        # has meanwhile re-scraped and stamped with a fresh date.
                         "UPDATE products SET scraped_date = ?, scraped_time = ? "
                         "WHERE id = ? AND scraped_date IS NULL",
                         updates,
@@ -235,7 +233,7 @@ def _add_missing_columns(db, cols, log):
 
 def _default_db_path():
     try:
-        from config import DATABASE_PATH   # the same database the program uses
+        from config import DATABASE_PATH  
         return Path(DATABASE_PATH)
     except Exception:
         return Path(__file__).resolve().parent / "store_scraper.db"

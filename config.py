@@ -2,22 +2,22 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE_PATH = BASE_DIR / "store_scraper.db"
-
 REQUEST_TIMEOUT = 15
 REQUEST_DELAY = 0.5
 MAX_WORKERS = 2
 MAX_PAGES = 500
-
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.5
 RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
-
 REFETCH_KNOWN_DETAIL_PAGES = False
+MAX_STALE_DAYS = 7
+AUTO_CHECK_INTERVAL_MINUTES = 60
 
 TRACKING_PARAMS = (
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "gclid", "fbclid", "msclkid", "yclid", "mc_cid", "mc_eid",
 )
+
 
 PAGE_QUERY_PARAMS = (
     "page", "pg", "paged", "pageno", "pagenum", "pagenumber",
@@ -46,15 +46,14 @@ RETAILERS = {
         "category_name_selector": '[data-role="product-tree-label-text"]',
         "category_fragment_selector": "[data-tree-fragment-url]",
         "fragment_category_link_selector": 'a[data-tree-link-level][href]',
-        "product_method": "detail",
-        "product_link_selector": (
-            "a.catalog-card-media[href], a.catalog-card-title[href]"
+        "product_method": "listing",
+        "product_card_selector": ".catalog-card",
+        "product_card_anchor_selector": "a.catalog-card-title[href]",
+        "product_link_selector": "a.catalog-card-title[href], a.catalog-card-media[href]",
+        "product_name_selector": (
+            "a.catalog-card-title", ".catalog-card-title", ".catalog-card-media img"
         ),
-        "detail_name_selector": "h1, title",
-        "detail_price_selector": (
-            "span.bd-product-detail-current-price[data-product-detail-price], "
-            "[data-product-detail-price]"
-        ),
+        "product_price_selector": ".catalog-card-price",
         "next_page_selector": (
             'a[aria-label="Nākamā lapa"][href], '
             'a[aria-label*="Nākam" i][href], '

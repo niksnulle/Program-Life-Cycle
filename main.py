@@ -7,19 +7,16 @@ from tkinter import messagebox, ttk
 from urllib.parse import urlsplit
 import webbrowser
 
-from config import RETAILERS
+from automation import StaleProductAutomation
+from config import AUTO_CHECK_INTERVAL_MINUTES, RETAILERS
 from database import Database
 from scraper import ScrapeCancelled, StoreScraper
 
 DISPLAY_LIMIT = 500
 MAX_LOG_LINES = 1000
-LIVE_REFRESH_SECONDS = 3.0   # products table refresh interval while scraping
-FILTER_DEBOUNCE_MS = 250     # wait for typing to pause before searching
-# Tk event.state bits: Shift=0x1, Control=0x4. 0x8 is the Command key on macOS
-# but NumLock on Windows, so it must only count on macOS; otherwise every click
-# looks "modified" while NumLock is on and click-to-toggle stops working.
+LIVE_REFRESH_SECONDS = 3.0   
+FILTER_DEBOUNCE_MS = 250 
 _SELECTION_MODIFIERS = 0x0001 | 0x0004 | (0x0008 if sys.platform == "darwin" else 0)
-
 
 class ScraperApp:
     def __init__(self, root):
@@ -39,6 +36,10 @@ class ScraperApp:
         self._last_product_refresh = 0.0
         self._refresh_job = None
         self._loading_categories = False
+        self._manual_scraping = False
+        self._auto_running = False
+        self._auto_timer_job = None
+        self._app_closing = threading.Event()
         self._cancel_scrape = threading.Event()
 
         self.retailer_var = tk.StringVar(value=list(RETAILERS)[0])
@@ -60,10 +61,14 @@ class ScraperApp:
         self._refresh_products()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._process_events)
+        self.root.after(1000, self._trigger_auto_check)
 
     def _on_close(self):
-        # Ask a running scrape to stop so the process can exit promptly.
+        self._app_closing.set()
         self._cancel_scrape.set()
+        if self._auto_timer_job is not None:
+            self.root.after_cancel(self._auto_timer_job)
+            self._auto_timer_job = None
         self.root.destroy()
 
     def _build_ui(self):
@@ -278,7 +283,6 @@ class ScraperApp:
         idx = self.category_list.nearest(event.y)
         if not (0 <= idx < len(self.displayed_categories)):
             return
-        # nearest() also answers for the empty area below the last row; ignore that.
         box = self.category_list.bbox(idx)
         if not box or not (box[1] <= event.y < box[1] + box[3]):
             return "break"
@@ -307,8 +311,6 @@ class ScraperApp:
         self._update_category_count()
 
     def _on_retailer_changed(self):
-        # Selections belong to one retailer; keeping them would make the
-        # "N selected" counter include categories of the previous retailer.
         self.selected_category_urls.clear()
         self._filter_categories()
 
@@ -362,7 +364,6 @@ class ScraperApp:
             self.product_url_var.get(),
             self.product_category_var.get(),
         )
-        # Only DISPLAY_LIMIT rows are ever shown, so only that many are fetched.
         total = self.database.count_products(*filters, retailer_id=rid)
         rows = self.database.search_products(*filters, retailer_id=rid, limit=DISPLAY_LIMIT)
         self.product_tree.delete(*self.product_tree.get_children())
@@ -395,6 +396,59 @@ class ScraperApp:
     def _run_bg(self, fn):
         threading.Thread(target=fn, daemon=True).start()
 
+    def _sync_scrape_controls(self):
+        busy = self._manual_scraping or self._auto_running
+        self.start_button.configure(state="disabled" if busy else "normal")
+        self.stop_button.configure(state="normal" if busy else "disabled")
+        if busy:
+            self.progress.start(10)
+        else:
+            self.progress.stop()
+
+    def _schedule_next_auto_check(self):
+        if self._app_closing.is_set():
+            return
+        if self._auto_timer_job is not None:
+            self.root.after_cancel(self._auto_timer_job)
+        interval_ms = max(60_000, int(AUTO_CHECK_INTERVAL_MINUTES * 60 * 1000))
+        self._auto_timer_job = self.root.after(interval_ms, self._trigger_auto_check)
+
+    def _trigger_auto_check(self):
+        self._auto_timer_job = None
+        if self._app_closing.is_set():
+            return
+        if self._manual_scraping or self._auto_running or self._loading_categories:
+            self._schedule_next_auto_check()
+            return
+
+        try:
+            max_products = int(self.max_products_var.get())
+            if max_products < 0:
+                max_products = 0
+        except ValueError:
+            max_products = 0
+
+        self._cancel_scrape.clear()
+        self._auto_running = True
+        self._sync_scrape_controls()
+        self.status_var.set("Auto-checking for stale products (> 7 days)...")
+
+        def work():
+            try:
+                runner = StaleProductAutomation(self.database, cancel_event=self._cancel_scrape)
+                saved, failed, deleted, cancelled = runner.run(
+                    max_products=max_products,
+                    progress_callback=lambda label, n, name: self.events.put(
+                        ("product", label, n, name)
+                    ),
+                    log_callback=lambda m: self.events.put(("log", m)),
+                )
+                self.events.put(("auto_finished", saved, failed, deleted, cancelled))
+            except Exception as exc:
+                self.events.put(("auto_error", f"Stale product automation failed: {exc}"))
+
+        self._run_bg(work)
+
     def load_categories(self):
         if self._loading_categories:
             return
@@ -422,6 +476,8 @@ class ScraperApp:
         self._run_bg(work)
 
     def start_scraping(self):
+        if self._manual_scraping or self._auto_running:
+            return
         retailer = self.retailer_var.get()
         all_cats = self.database.get_categories(self.retailer_ids[retailer])
         cats = [c.copy() for c in all_cats if c["url"] in self.selected_category_urls]
@@ -437,9 +493,8 @@ class ScraperApp:
             return
 
         self._cancel_scrape.clear()
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.progress.start(10)
+        self._manual_scraping = True
+        self._sync_scrape_controls()
         self.status_var.set("Scraping...")
         self._log(f"Starting scrape for {retailer}: {len(cats)} categories")
 
@@ -519,9 +574,8 @@ class ScraperApp:
         elif kind == "log":
             self._log(event[1])
         elif kind in ("finished", "error"):
-            self.progress.stop()
-            self.start_button.configure(state="normal")
-            self.stop_button.configure(state="disabled")
+            self._manual_scraping = False
+            self._sync_scrape_controls()
             if kind == "finished":
                 _, total, failed, cancelled = event
                 prefix = "Stopped." if cancelled else "Finished."
@@ -537,6 +591,28 @@ class ScraperApp:
                 self.status_var.set("An error occurred.")
                 self._log(event[1])
                 messagebox.showerror("Error", event[1])
+        elif kind in ("auto_finished", "auto_error"):
+            self._auto_running = False
+            self._sync_scrape_controls()
+            if kind == "auto_finished":
+                _, saved, failed, deleted, cancelled = event
+                if cancelled:
+                    self.status_var.set("Auto-check stopped.")
+                elif saved or deleted or failed:
+                    msg = f"Auto-check finished: {saved} saved, {deleted} stale deleted."
+                    if failed:
+                        msg += f" {failed} failed."
+                    self.status_var.set(msg)
+                else:
+                    self.status_var.set("Ready (no stale products > 7 days)")
+                if self.pages.select() == str(self.products_page):
+                    self._refresh_products()
+                else:
+                    self._products_dirty = True
+            else:
+                self.status_var.set("Auto-check error (see log).")
+                self._log(event[1])
+            self._schedule_next_auto_check()
 
     def _process_events(self):
         try:
